@@ -26,26 +26,33 @@ async function sendTelegramMessage(chatId, text, replyToMessageId) {
 
 async function downloadTelegramPhoto(fileId) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
-  const metaRes = await fetch(
-    'https://api.telegram.org/bot' + token + '/getFile?file_id=' + encodeURIComponent(fileId)
-  );
-  const metaJson = await metaRes.json();
-  if (!metaRes.ok || !metaJson.ok || !metaJson.result?.file_path) {
-    throw new Error('Gagal mengambil info file foto dari Telegram.');
-  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const metaRes = await fetch(
+      'https://api.telegram.org/bot' + token + '/getFile?file_id=' + encodeURIComponent(fileId),
+      { signal: controller.signal }
+    );
+    const metaJson = await metaRes.json();
+    if (!metaRes.ok || !metaJson.ok || !metaJson.result?.file_path) {
+      throw new Error('Gagal mengambil info file foto dari Telegram.');
+    }
 
-  const fileUrl = 'https://api.telegram.org/file/bot' + token + '/' + metaJson.result.file_path;
-  const fileRes = await fetch(fileUrl);
-  if (!fileRes.ok) {
-    throw new Error('Gagal mengunduh foto dari server Telegram.');
-  }
+    const fileUrl = 'https://api.telegram.org/file/bot' + token + '/' + metaJson.result.file_path;
+    const fileRes = await fetch(fileUrl, { signal: controller.signal });
+    if (!fileRes.ok) {
+      throw new Error('Gagal mengunduh foto dari server Telegram.');
+    }
 
-  const arrayBuffer = await fileRes.arrayBuffer();
-  const contentType = fileRes.headers.get('content-type') || 'image/jpeg';
-  return {
-    buffer: Buffer.from(arrayBuffer),
-    mimeType: contentType.startsWith('image/') ? contentType : 'image/jpeg'
-  };
+    const arrayBuffer = await fileRes.arrayBuffer();
+    const contentType = fileRes.headers.get('content-type') || 'image/jpeg';
+    return {
+      buffer: Buffer.from(arrayBuffer),
+      mimeType: contentType.startsWith('image/') ? contentType : 'image/jpeg'
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function isAllowedChat(chatId) {
@@ -103,6 +110,9 @@ export default async function handler(req, res) {
     }
   }
 
+  let allowedChatId = null;
+  let lastMessageId = null;
+
   try {
     const update = await readJsonBody(req);
     const msg = update.message || update.edited_message;
@@ -112,6 +122,7 @@ export default async function handler(req, res) {
 
     const chatId = msg.chat.id;
     const messageId = msg.message_id;
+    lastMessageId = messageId;
 
     if (!isAllowedChat(chatId)) {
       await sendTelegramMessage(
@@ -122,10 +133,19 @@ export default async function handler(req, res) {
       return sendJson(res, 200, { ok: true, unauthorized: true });
     }
 
+    allowedChatId = chatId;
+
     const text = (msg.text || msg.caption || '').trim();
     const hasPhoto = Array.isArray(msg.photo) && msg.photo.length > 0;
+    const hasImageDoc = Boolean(
+      msg.document &&
+      msg.document.file_id &&
+      typeof msg.document.mime_type === 'string' &&
+      msg.document.mime_type.startsWith('image/')
+    );
+    const isImage = hasPhoto || hasImageDoc;
 
-    if (!hasPhoto && /^\/(start|help)\b/i.test(text)) {
+    if (!isImage && /^\/(start|help)\b/i.test(text)) {
       const helpMsg = [
         '<b>MyJurnal Bot Aktif</b>',
         '',
@@ -135,14 +155,14 @@ export default async function handler(req, res) {
         '   • <code>-45.5</code> atau <code>loss 45.5</code> (USD)',
         '   • <code>cuan 500rb</code> atau <code>loss 1.2jt</code> (IDR otomatis dikonversi ke USD)',
         '2. <b>Kirim Foto Screenshot PnL:</b>',
-        '   • Langsung kirim gambar hasil trading Anda, AI akan otomatis membaca angka profit/loss.',
+        '   • Langsung kirim gambar hasil trading (MT4/MT5/Broker), bisa tambahkan caption <code>idr</code> atau <code>usd</code> jika perlu.',
         '3. <b>Cek Ringkasan:</b> ketik <code>/hariini</code>'
       ].join('\n');
       await sendTelegramMessage(chatId, helpMsg, messageId);
       return sendJson(res, 200, { ok: true });
     }
 
-    if (!hasPhoto && /^\/(hariini|ringkasan|status)\b/i.test(text)) {
+    if (!isImage && /^\/(hariini|ringkasan|status)\b/i.test(text)) {
       const rateInfo = await getLiveUsdIdrRate(false);
       const summaryText = await buildTodaySummaryText(rateInfo.rate);
       await sendTelegramMessage(chatId, '<b>Ringkasan MyJurnal</b>\n\n' + summaryText, messageId);
@@ -152,10 +172,12 @@ export default async function handler(req, res) {
     let parsed = null;
     let source = 'telegramtext';
 
-    if (hasPhoto) {
+    if (isImage) {
       source = 'telegramphoto';
-      const largestPhoto = msg.photo[msg.photo.length - 1];
-      const { buffer, mimeType } = await downloadTelegramPhoto(largestPhoto.file_id);
+      const fileId = hasPhoto
+        ? msg.photo[msg.photo.length - 1].file_id
+        : msg.document.file_id;
+      const { buffer, mimeType } = await downloadTelegramPhoto(fileId);
       parsed = await parsePhotoWithGemini(buffer, mimeType, text);
     } else if (text) {
       parsed = parseTextPnL(text);
@@ -220,6 +242,19 @@ export default async function handler(req, res) {
     await sendTelegramMessage(chatId, confirmMsg, messageId);
     return sendJson(res, 200, { ok: true, entrycode: entry.entrycode });
   } catch (err) {
+    if (allowedChatId) {
+      try {
+        await sendTelegramMessage(
+          allowedChatId,
+          '<b>Gagal Memproses Pesan/Foto</b>\nPenyebab: <code>' +
+            String(err.message || 'Terjadi kesalahan server').slice(0, 200) +
+            '</code>',
+          lastMessageId
+        );
+      } catch {
+        // Abaikan jika pengiriman pesan error gagal
+      }
+    }
     return sendJson(res, 200, { ok: false, error: err.message });
   }
 }

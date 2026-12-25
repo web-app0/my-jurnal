@@ -268,6 +268,7 @@ function lockAppLocally(notice) {
   state.pinBuffer = '';
   state.summaryCache.clear();
   state.historyCache.clear();
+  localStorage.removeItem('mj_boot_cache_v1');
   el('app-shell').classList.add('hidden');
   el('pin-screen').classList.remove('hidden');
   renderPinDots();
@@ -353,8 +354,192 @@ function handlePinKey(key) {
 }
 
 // ============================================================================
-// Data Fetching & In-Memory Cache Management
+// Data Fetching, Instant Boot Cache & Optimistic UI Helpers
 // ============================================================================
+const BOOT_CACHE_KEY = 'mj_boot_cache_v1';
+
+function saveBootCache() {
+  try {
+    const currentSummary = state.summaryCache.get(state.currentMonth) || null;
+    localStorage.setItem(
+      BOOT_CACHE_KEY,
+      JSON.stringify({
+        month: state.currentMonth,
+        summary: currentSummary,
+        overallStats: state.overallStats,
+        rateInfo: state.rateInfo,
+        historyItems: state.historyItems.slice(0, 15),
+        historyHasMore: state.historyHasMore,
+        savedAt: Date.now()
+      })
+    );
+  } catch {
+    // Abaikan jika storage penuh
+  }
+}
+
+function hydrateFromBootCache() {
+  try {
+    const raw = localStorage.getItem(BOOT_CACHE_KEY);
+    if (!raw) return false;
+    const cached = JSON.parse(raw);
+    if (!cached || !cached.summary) return false;
+    state.summaryCache.set(cached.month || state.currentMonth, cached.summary);
+    if (cached.overallStats) state.overallStats = cached.overallStats;
+    if (cached.rateInfo) state.rateInfo = cached.rateInfo;
+    if (Array.isArray(cached.historyItems)) {
+      state.historyItems = cached.historyItems;
+      state.historyOffset = cached.historyItems.length;
+      state.historyHasMore = Boolean(cached.historyHasMore);
+      state.historyLoadedOnce = true;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function computeStatsFromList(rows) {
+  let totalNetUsd = 0;
+  let totalProfitUsd = 0;
+  let totalLossUsd = 0;
+  let profitCount = 0;
+  let lossCount = 0;
+
+  for (const r of rows) {
+    const signed = Number(r.signedusd) || 0;
+    const absUsd = Number(r.amountusd) || Math.abs(signed);
+    totalNetUsd += signed;
+    if (r.entrytype === 'profit' || signed >= 0) {
+      totalProfitUsd += absUsd;
+      profitCount += 1;
+    } else {
+      totalLossUsd += absUsd;
+      lossCount += 1;
+    }
+  }
+  const totalCount = profitCount + lossCount;
+  const winRate = totalCount > 0 ? Math.round((profitCount / totalCount) * 1000) / 10 : 0;
+  return {
+    totalNetUsd: Math.round(totalNetUsd * 100) / 100,
+    totalProfitUsd: Math.round(totalProfitUsd * 100) / 100,
+    totalLossUsd: Math.round(totalLossUsd * 100) / 100,
+    profitCount,
+    lossCount,
+    totalCount,
+    winRate
+  };
+}
+
+function recomputeMonthSummaryCache(monthData) {
+  if (!monthData) return;
+  const entries = monthData.monthEntries || [];
+  monthData.monthStats = computeStatsFromList(entries);
+  const dailyTotals = {};
+  for (const row of entries) {
+    const d = row.tradedate;
+    if (!dailyTotals[d]) {
+      dailyTotals[d] = { netUsd: 0, count: 0, profitCount: 0, lossCount: 0 };
+    }
+    dailyTotals[d].netUsd = Math.round((dailyTotals[d].netUsd + Number(row.signedusd)) * 100) / 100;
+    dailyTotals[d].count += 1;
+    if (row.entrytype === 'profit') {
+      dailyTotals[d].profitCount += 1;
+    } else {
+      dailyTotals[d].lossCount += 1;
+    }
+  }
+  monthData.dailyTotals = dailyTotals;
+}
+
+function adjustOverallStats(deltaSign, entry) {
+  const s = state.overallStats;
+  const signed = (Number(entry.signedusd) || 0) * deltaSign;
+  const absUsd = Number(entry.amountusd) || Math.abs(Number(entry.signedusd) || 0);
+  s.totalNetUsd = Math.round((s.totalNetUsd + signed) * 100) / 100;
+  if (entry.entrytype === 'profit') {
+    s.totalProfitUsd = Math.max(0, Math.round((s.totalProfitUsd + absUsd * deltaSign) * 100) / 100);
+    s.profitCount = Math.max(0, s.profitCount + deltaSign);
+  } else {
+    s.totalLossUsd = Math.max(0, Math.round((s.totalLossUsd + absUsd * deltaSign) * 100) / 100);
+    s.lossCount = Math.max(0, s.lossCount + deltaSign);
+  }
+  s.totalCount = s.profitCount + s.lossCount;
+  s.winRate = s.totalCount > 0 ? Math.round((s.profitCount / s.totalCount) * 1000) / 10 : 0;
+}
+
+function applyOptimisticMutation({ added, updated, deletedItem }) {
+  if (added) {
+    const m = added.tradedate.slice(0, 7);
+    const md = state.summaryCache.get(m);
+    if (md) {
+      md.monthEntries.push(added);
+      recomputeMonthSummaryCache(md);
+    }
+    adjustOverallStats(1, added);
+    if (!el('filter-month').value && !el('filter-type').value && !el('filter-search').value.trim()) {
+      state.historyItems = [added, ...state.historyItems];
+      state.historyOffset = state.historyItems.length;
+    }
+  }
+
+  if (updated) {
+    const oldItem = findEntryById(updated.id);
+    if (oldItem) {
+      adjustOverallStats(-1, oldItem);
+      const oldMonth = state.summaryCache.get(oldItem.tradedate.slice(0, 7));
+      if (oldMonth) {
+        oldMonth.monthEntries = oldMonth.monthEntries.filter((x) => x.id !== updated.id);
+        recomputeMonthSummaryCache(oldMonth);
+      }
+    }
+    adjustOverallStats(1, updated);
+    const newMonth = state.summaryCache.get(updated.tradedate.slice(0, 7));
+    if (newMonth) {
+      newMonth.monthEntries.push(updated);
+      recomputeMonthSummaryCache(newMonth);
+    }
+    state.historyItems = state.historyItems.map((x) => (x.id === updated.id ? updated : x));
+  }
+
+  if (deletedItem) {
+    adjustOverallStats(-1, deletedItem);
+    const md = state.summaryCache.get(deletedItem.tradedate.slice(0, 7));
+    if (md) {
+      md.monthEntries = md.monthEntries.filter((x) => x.id !== deletedItem.id);
+      recomputeMonthSummaryCache(md);
+    }
+    state.historyItems = state.historyItems.filter((x) => x.id !== deletedItem.id);
+    state.historyOffset = state.historyItems.length;
+  }
+
+  state.historyCache.clear();
+  saveBootCache();
+  renderActiveViews();
+}
+
+function populateMonthFilterOptions() {
+  const selectEl = el('filter-month');
+  if (!selectEl) return;
+  const currentVal = selectEl.value;
+  selectEl.innerHTML = '';
+
+  const allOpt = document.createElement('option');
+  allOpt.value = '';
+  allOpt.textContent = 'Semua Bulan';
+  selectEl.appendChild(allOpt);
+
+  let cursor = state.todayJakarta.slice(0, 7);
+  for (let i = 0; i < 18; i++) {
+    const opt = document.createElement('option');
+    opt.value = cursor;
+    opt.textContent = formatMonthLabel(cursor);
+    selectEl.appendChild(opt);
+    cursor = shiftMonth(cursor, -1);
+  }
+  selectEl.value = currentVal;
+}
+
 function invalidateDataCaches() {
   state.summaryCache.clear();
   state.historyCache.clear();
@@ -372,6 +557,7 @@ async function fetchMonthSummary(monthStr, force = false) {
   if (data.rateInfo && data.rateInfo.rate) {
     state.rateInfo = data.rateInfo;
   }
+  saveBootCache();
   return data;
 }
 
@@ -801,15 +987,30 @@ async function enterAuthenticatedApp() {
     tgDesc.textContent = 'Isi TELEGRAM_BOT_TOKEN & ALLOWED_CHAT_ID di Vercel';
   }
 
-  applyCurrencyUI();
+  populateMonthFilterOptions();
   applyPrivacyUI();
   el('add-date').value = state.todayJakarta;
 
-  await loadCalendarView(true);
-  el('add-date').value = state.todayJakarta;
+  // Render instan dari boot cache jika ada (0ms), lalu sinkronkan di latar belakang
+  const hasBootCache = hydrateFromBootCache();
+  applyCurrencyUI();
+  if (hasBootCache) {
+    renderActiveViews();
+  }
+
+  Promise.all([
+    loadCalendarView(true),
+    loadHistoryView(true, true)
+  ]).then(() => {
+    el('add-date').value = state.todayJakarta;
+    saveBootCache();
+  });
 }
 
 function wireEvents() {
+  // Cegah pinch-zoom di iOS Safari PWA
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
+
   // PIN Keypad
   el('pin-keypad').addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-key]');
@@ -943,10 +1144,11 @@ function wireEvents() {
       el('add-amount').value = '';
       updateAddConversionPreview();
       state.currentMonth = tradedate.slice(0, 7);
-      invalidateDataCaches();
-      await loadCalendarView(true);
+      applyOptimisticMutation({ added: res.entry });
       showToast('Tersimpan (' + res.entry.entrycode + ')');
       switchTab('calendar');
+      // Sinkron latar belakang tanpa memblokir UI
+      fetchMonthSummary(state.currentMonth, true).then(() => renderActiveViews()).catch(() => {});
     } catch (err) {
       showToast(err.message || 'Gagal menyimpan catatan.', 'error');
     } finally {
@@ -983,8 +1185,7 @@ function wireEvents() {
         })
       });
       el('day-add-amount').value = '';
-      invalidateDataCaches();
-      await loadCalendarView(true);
+      applyOptimisticMutation({ added: res.entry });
       renderDayModalContent(state.selectedDayDate);
       showToast('Ditambahkan (' + res.entry.entrycode + ')');
     } catch (err) {
@@ -1029,7 +1230,7 @@ function wireEvents() {
 
     btn.disabled = true;
     try {
-      await apiFetch('/api/entries/' + encodeURIComponent(id), {
+      const res = await apiFetch('/api/entries/' + encodeURIComponent(id), {
         method: 'PATCH',
         body: JSON.stringify({
           entrytype: el('edit-type').value,
@@ -1039,11 +1240,7 @@ function wireEvents() {
         })
       });
       closeEditModal();
-      invalidateDataCaches();
-      await loadCalendarView(true);
-      if (state.activeTab === 'history') {
-        await loadHistoryView(true, true);
-      }
+      applyOptimisticMutation({ updated: res.entry });
       if (state.selectedDayDate && !el('day-modal').classList.contains('hidden')) {
         renderDayModalContent(state.selectedDayDate);
       }
@@ -1064,24 +1261,24 @@ function wireEvents() {
   el('btn-confirm-yes').addEventListener('click', async () => {
     const id = state.pendingDeleteId;
     if (!id) return;
-    const btn = el('btn-confirm-yes');
-    btn.disabled = true;
-    try {
-      await apiFetch('/api/entries/' + encodeURIComponent(id), { method: 'DELETE' });
-      closeConfirmDelete();
-      invalidateDataCaches();
-      await loadCalendarView(true);
-      if (state.activeTab === 'history') {
-        await loadHistoryView(true, true);
-      }
+    const deletedItem = findEntryById(id);
+    closeConfirmDelete();
+
+    // Hapus optimistik seketika di UI
+    if (deletedItem) {
+      applyOptimisticMutation({ deletedItem });
       if (state.selectedDayDate && !el('day-modal').classList.contains('hidden')) {
         renderDayModalContent(state.selectedDayDate);
       }
+    }
+
+    try {
+      await apiFetch('/api/entries/' + encodeURIComponent(id), { method: 'DELETE' });
       showToast('Catatan dihapus.');
     } catch (err) {
+      invalidateDataCaches();
+      await Promise.all([loadCalendarView(true), loadHistoryView(true, true)]);
       showToast(err.message || 'Gagal menghapus catatan.', 'error');
-    } finally {
-      btn.disabled = false;
     }
   });
 

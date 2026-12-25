@@ -1,4 +1,4 @@
-const CACHE_NAME = 'myjurnal-shell-v1';
+const CACHE_NAME = 'myjurnal-shell-v2';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -38,20 +38,25 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Jangan pernah cache endpoint API agar data & autentikasi PIN selalu fresh
+  // Endpoint API selalu langsung ke jaringan agar data & PIN selalu mutakhir
   if (url.pathname.startsWith('/api/')) {
     return;
   }
 
+  // Strategi Stale-While-Revalidate: tampil instan dari cache, perbarui di latar belakang
   event.respondWith(
-    fetch(req)
-      .then((res) => {
-        if (res && res.status === 200) {
-          const copy = res.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-        }
-        return res;
-      })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+    caches.match(req).then((cached) => {
+      const networkPromise = fetch(req)
+        .then((res) => {
+          if (res && res.status === 200) {
+            const copy = res.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+          }
+          return res;
+        })
+        .catch(() => cached);
+
+      return cached || networkPromise;
+    })
   );
 });
