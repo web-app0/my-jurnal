@@ -2,7 +2,7 @@ import { supabaseRequest } from '../../lib/supabase.js';
 import { readJsonBody, sendJson } from '../../lib/auth.js';
 import { createTradeEntry, getTodayJakarta, computeSummaryStats } from '../../lib/entries.js';
 import { getLiveUsdIdrRate } from '../../lib/rates.js';
-import { parseTextPnL, parsePhotoWithGemini, parseTextWithGemini } from '../../lib/telegramParser.js';
+import { parseTextPnL, parsePhotoWithGemini, parseTextWithGemini, diagnoseGeminiModels } from '../../lib/telegramParser.js';
 
 async function sendTelegramMessage(chatId, text, replyToMessageId) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
@@ -174,13 +174,28 @@ export default async function handler(req, res) {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (!isImage && /^\/cekgemini\b/i.test(text)) {
+      const diag = await diagnoseGeminiModels();
+      const diagMsg = [
+        '<b>Diagnostik Gemini AI</b>',
+        'Model tersedia: <code>' + diag.models.join(', ') + '</code>',
+        'Diuji: <code>' + diag.testedModel + '</code> (' + diag.latencyMs + ' ms)',
+        diag.ok ? 'Status: <b>OK</b> (' + diag.reply + ')' : 'Status: <b>GAGAL</b> — <code>' + diag.error + '</code>'
+      ].join('\n');
+      await sendTelegramMessage(chatId, diagMsg, messageId);
+      return sendJson(res, 200, { ok: true });
+    }
+
     let parsed = null;
     let source = 'telegramtext';
 
     if (isImage) {
       source = 'telegramphoto';
+      const photoIdx = hasPhoto
+        ? (msg.photo.length >= 3 ? msg.photo.length - 2 : msg.photo.length - 1)
+        : 0;
       const fileId = hasPhoto
-        ? msg.photo[msg.photo.length - 1].file_id
+        ? msg.photo[photoIdx].file_id
         : msg.document.file_id;
       const { buffer, mimeType } = await downloadTelegramPhoto(fileId);
       parsed = await parsePhotoWithGemini(buffer, mimeType, text);
