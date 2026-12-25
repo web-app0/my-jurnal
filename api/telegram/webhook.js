@@ -27,7 +27,7 @@ async function sendTelegramMessage(chatId, text, replyToMessageId) {
 async function downloadTelegramPhoto(fileId) {
   const token = process.env.TELEGRAM_BOT_TOKEN;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), 12000);
   try {
     const metaRes = await fetch(
       'https://api.telegram.org/bot' + token + '/getFile?file_id=' + encodeURIComponent(fileId),
@@ -50,6 +50,11 @@ async function downloadTelegramPhoto(fileId) {
       buffer: Buffer.from(arrayBuffer),
       mimeType: contentType.startsWith('image/') ? contentType : 'image/jpeg'
     };
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error('Timeout mengunduh foto dari server Telegram (>12 detik).');
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
