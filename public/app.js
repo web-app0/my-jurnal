@@ -185,7 +185,7 @@ function applyTheme(theme) {
 
   const metaTheme = el('meta-theme-color');
   if (metaTheme) {
-    metaTheme.setAttribute('content', state.theme === 'dark' ? '#0B1726' : '#F6F3EC');
+    metaTheme.setAttribute('content', state.theme === 'dark' ? '#08101C' : '#F6F3EC');
   }
 
   const sunIcon = el('icon-sun');
@@ -209,6 +209,8 @@ function applyCurrencyUI() {
   el('cur-label-idr').classList.toggle('active', !isUsd);
   el('set-cur-usd').classList.toggle('active', isUsd);
   el('set-cur-idr').classList.toggle('active', !isUsd);
+  const analyticsCurLabel = el('analytics-cur-label');
+  if (analyticsCurLabel) analyticsCurLabel.textContent = state.currency;
 
   const rate = Number(state.rateInfo.rate) || 16200;
   el('header-rate-badge').textContent = '1 USD = Rp ' + Math.round(rate).toLocaleString('id-ID');
@@ -699,13 +701,93 @@ function renderCalendarFromData(data) {
         pnlSpan.classList.add('text-loss');
       }
       pnlSpan.textContent = formatMoney(info.netUsd, { compact: true });
-    } else {
-      pnlSpan.textContent = '';
+      cell.appendChild(pnlSpan);
+    } else if (dateStr === state.todayJakarta) {
+      const todayDot = document.createElement('span');
+      todayDot.className = 'cal-today-dot';
+      cell.appendChild(todayDot);
     }
 
-    cell.appendChild(pnlSpan);
     grid.appendChild(cell);
   }
+
+  renderMonthlyAnalyticsChart(data);
+}
+
+function renderMonthlyAnalyticsChart(data) {
+  const pnlEl = el('analytics-pnl');
+  const deltaEl = el('analytics-delta');
+  const svg = el('analytics-chart-svg');
+  if (!pnlEl || !deltaEl || !svg) return;
+
+  const ms = data.monthStats || { totalNetUsd: 0, winRate: 0, totalCount: 0 };
+  pnlEl.textContent = formatMoney(ms.totalNetUsd);
+  pnlEl.classList.toggle('text-profit', ms.totalNetUsd > 0);
+  pnlEl.classList.toggle('text-loss', ms.totalNetUsd < 0);
+
+  if (ms.totalCount === 0) {
+    deltaEl.textContent = '▲ 0.0% WR';
+    deltaEl.className = 'analytics-delta';
+  } else if (ms.totalNetUsd >= 0) {
+    deltaEl.textContent = '▲ ' + ms.winRate + '% WR';
+    deltaEl.className = 'analytics-delta text-profit';
+  } else {
+    deltaEl.textContent = '▼ ' + ms.winRate + '% WR';
+    deltaEl.className = 'analytics-delta text-loss';
+  }
+
+  // Bangun titik kurva kumulatif riil berdasarkan tanggal yang memiliki transaksi
+  const dailyTotals = data.dailyTotals || {};
+  const sortedDates = Object.keys(dailyTotals).sort();
+  const pointsUsd = [0];
+  let running = 0;
+  for (const d of sortedDates) {
+    running = Math.round((running + (Number(dailyTotals[d].netUsd) || 0)) * 100) / 100;
+    pointsUsd.push(running);
+  }
+
+  const w = 220;
+  const h = 68;
+  const padX = 8;
+  const padY = 10;
+
+  if (pointsUsd.length === 1) {
+    // Belum ada transaksi bulan ini -> garis datar baseline halus
+    svg.innerHTML =
+      '<line x1="8" y1="46" x2="212" y2="46" stroke="rgba(147,165,189,0.28)" stroke-width="1.5" stroke-dasharray="3 3"/>' +
+      '<circle cx="212" cy="46" r="3" fill="rgba(226,190,83,0.65)"/>';
+    return;
+  }
+
+  const minVal = Math.min(...pointsUsd);
+  const maxVal = Math.max(...pointsUsd);
+  const span = maxVal - minVal || 1;
+  const coords = pointsUsd.map((val, idx) => {
+    const x = padX + (idx / (pointsUsd.length - 1)) * (w - padX * 2);
+    const y = h - padY - ((val - minVal) / span) * (h - padY * 2);
+    return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+  });
+
+  const strokeColor = ms.totalNetUsd >= 0 ? '#10B981' : '#F43F5E';
+  const fillColor = ms.totalNetUsd >= 0 ? 'rgba(16,185,129,0.16)' : 'rgba(244,63,94,0.16)';
+
+  const linePath = coords
+    .map((p, i) => (i === 0 ? 'M' + p.x + ' ' + p.y : 'L' + p.x + ' ' + p.y))
+    .join(' ');
+  const areaPath =
+    linePath +
+    ' L' + coords[coords.length - 1].x + ' ' + (h - 2) +
+    ' L' + coords[0].x + ' ' + (h - 2) + ' Z';
+
+  const dotsSvg = coords
+    .slice(1)
+    .map((p) => '<circle cx="' + p.x + '" cy="' + p.y + '" r="2.6" fill="' + strokeColor + '" stroke="#08101C" stroke-width="1"/>')
+    .join('');
+
+  svg.innerHTML =
+    '<path d="' + areaPath + '" fill="' + fillColor + '"/>' +
+    '<path d="' + linePath + '" fill="none" stroke="' + strokeColor + '" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>' +
+    dotsSvg;
 }
 
 function buildEntryRowElement(item) {
@@ -1052,6 +1134,7 @@ function wireEvents() {
   };
 
   el('btn-currency-toggle').addEventListener('click', () => toggleCurrency());
+  el('analytics-cur-btn').addEventListener('click', () => toggleCurrency());
   el('set-cur-usd').addEventListener('click', () => toggleCurrency('USD'));
   el('set-cur-idr').addEventListener('click', () => toggleCurrency('IDR'));
 
